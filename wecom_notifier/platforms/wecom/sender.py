@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import site
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import Callable, Dict, Any, Tuple, Optional
 import requests
 
+import wecom_notifier
 from wecom_notifier.core.logger import get_logger
 from wecom_notifier.core.webhook_identity import webhook_identity
 from .exceptions import (
@@ -57,46 +59,41 @@ def _http_environment():
     return snapshot
 
 
-_PACKAGE_PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-
-def _is_default_site_package_parent(path):
-    """普通安装的 site-packages 已由子进程默认提供，前置到 PYTHONPATH 会压过标准库。"""
-    candidates = []
-    try:
-        candidates.extend(site.getsitepackages())
-    except Exception:
-        pass
-    try:
-        candidates.append(site.getusersitepackages())
-    except Exception:
-        pass
-    target = os.path.normcase(os.path.realpath(path))
-    return any(
-        candidate and os.path.normcase(os.path.realpath(candidate)) == target
-        for candidate in candidates
-    )
-
-
 def _worker_environment():
-    """让子进程能导入父进程实际使用的这份 wecom_notifier，即使父进程只改了 sys.path。"""
+    """源码树可能只通过父进程的 sys.path 可见；默认安装目录则不要压过标准库。"""
     env = os.environ.copy()
-    if _is_default_site_package_parent(_PACKAGE_PARENT):
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(wecom_notifier.__file__)))
+    normalized = os.path.normcase(os.path.realpath(parent))
+    if any(
+        os.path.normcase(os.path.realpath(path)) == normalized
+        for path in [*site.getsitepackages(), site.getusersitepackages()]
+    ):
         return env
     existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = _PACKAGE_PARENT if not existing else _PACKAGE_PARENT + os.pathsep + existing
+    env["PYTHONPATH"] = parent + os.pathsep + existing if existing else parent
     return env
 
 
-def _worker_stderr_first_line(stderr_file):
-    """读取子进程 stderr 的首行，用于在启动失败时保留异常类型。"""
+def _worker_stderr_last_line(stderr_file):
+    """只诊断最后一个完整的非空行；任意异常消息都可能含有 webhook。"""
     if stderr_file is None:
         return ""
     try:
-        stderr_file.seek(0)
-        return stderr_file.readline().decode("utf-8", "replace").strip()
-    except Exception:
-        return ""
+        size = stderr_file.seek(0, os.SEEK_END)
+        start = max(0, size - 4096)
+        stderr_file.seek(start)
+        tail = stderr_file.read(4096)
+    except OSError:
+        return "<stderr read failed>"
+    if start:
+        _, _, tail = tail.partition(b"\n")  # 丢弃可能被截断的首行。
+    line = tail.rstrip().rsplit(b"\n", 1)[-1].strip().decode("utf-8", "replace")
+    if re.fullmatch(r"(?:ModuleNotFoundError|ImportError): No module named '[\w.]+'", line):
+        return line
+    kind, _, _ = line.partition(":")
+    if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", kind):
+        return kind
+    return "<stderr detail omitted>" if line else ""
 
 
 def _post(post, url, data, timeout):
@@ -173,14 +170,13 @@ class _HTTPWorker:
         if job is None:
             return
         result = job[0]
-        stderr_file = None
         stdin_broken_pipe = False
+        stderr_file = None
         try:
             try:
                 stderr_file = tempfile.TemporaryFile()
             except OSError:
-                # 只读部署可能没有可写临时目录；降级到 DEVNULL，不让诊断捕获阻塞发送。
-                pass
+                get_logger().warning("WORKER-STDERR-DEVNULL: temporary file unavailable")
             with subprocess.Popen(
                 [sys.executable, "-m", "wecom_notifier.platforms.wecom._http_worker", str(os.getpid())],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -211,10 +207,7 @@ class _HTTPWorker:
                         del wire
                         line = process.stdout.readline()
                         if not line:
-                            detail = _worker_stderr_first_line(stderr_file)
-                            if detail:
-                                get_logger().error("HTTP worker exited without a reply: {}", detail)
-                            raise EOFError("HTTP worker exited without a reply" + (f": {detail}" if detail else ""))
+                            raise EOFError("HTTP worker exited without a reply")
                         reply = json.loads(line)
                         del payload
                         result.set_result(reply)
@@ -229,6 +222,9 @@ class _HTTPWorker:
                 # Popen 清理时可能再次抛出断管；仅标记原先发生在写入/flush 的断管。
                 result.set_result((None, None, "stdin-broken-pipe"))
             else:
+                if isinstance(error, EOFError):
+                    # Popen 已回收子进程；由调用线程输出脱敏诊断，不在监控线程调用错误日志 sink。
+                    error.worker_stderr = _worker_stderr_last_line(stderr_file)
                 # 不保留含管道和消息缓冲区的 traceback。
                 result.set_exception(error.with_traceback(None))
         finally:
@@ -593,6 +589,11 @@ class Sender:
                     last_error = NetworkError("Connection failed")
                     self.logger.warning(f"Connection failed for webhook_id={webhook_identity(webhook_url)}")
                 else:
+                    detail = getattr(error, "worker_stderr", None)
+                    if detail:
+                        self.logger.error(
+                            "WORKER-STDERR-LASTLINE for webhook_id={}: {}", webhook_identity(webhook_url), detail,
+                        )
                     return self._unexpected_error(type(error).__name__, webhook_url)
 
             # 处理网络错误重试
